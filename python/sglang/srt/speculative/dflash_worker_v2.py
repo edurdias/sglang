@@ -945,6 +945,24 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"got {self.block_size}."
             )
 
+        self._suffix_cascade = None
+        self._last_used_suffix: Optional[torch.Tensor] = None
+        suffix_min_match = int(get_spec().speculative_dflash_suffix_min_match)
+        if suffix_min_match > 0:
+            from sglang.srt.speculative.dflash_suffix_cascade import (
+                DFlashSuffixCascade,
+            )
+
+            max_reqs = int(self.model_runner.req_to_token_pool.size)
+            self._suffix_cascade = DFlashSuffixCascade(
+                max_num_reqs=max_reqs,
+                block_size=int(self.block_size),
+                draft_block_size=int(self.draft_block_size),
+                min_match=suffix_min_match,
+                min_valid=int(get_spec().speculative_dflash_suffix_min_valid),
+                device=self.device,
+            )
+
         self._mask_token = draft_config.mask_token
         self._mask_token_id_override = draft_config.mask_token_id
         self._mask_token_id = self._resolve_mask_token_id(
@@ -3816,6 +3834,22 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
+            if self._suffix_cascade is not None:
+                append_next_mask = None
+                if batch.chunked_req is not None:
+                    append_next_mask = torch.tensor(
+                        [0 if req is batch.chunked_req else 1 for req in batch.reqs],
+                        dtype=torch.int8,
+                        device=device,
+                    )
+                self._suffix_cascade.record_prefill(
+                    input_ids=batch.input_ids,
+                    next_token_ids=next_token_ids,
+                    req_pool_indices=batch.req_pool_indices,
+                    extend_lens=ctx_lens,
+                    prefix_lens=draft_seq_lens,
+                    append_next_mask=append_next_mask,
+                )
             self._after_target_prefill(
                 batch,
                 extra_hidden,
@@ -3892,6 +3926,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if (
             self._megakernel_dflash_runtime is not None
+            and self._suffix_cascade is None
             and not batch.sampling_info.facts.watermark
         ):
             # The bound runtime runs the whole round, or returns None for the stock one.
@@ -4370,6 +4405,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        if self._suffix_cascade is not None:
+            self._last_used_suffix = self._suffix_cascade.apply(
+                req_pool_indices=batch.req_pool_indices,
+                draft_tokens=draft_tokens,
+                selector_sample=self._selector_sample,
+            )
+        else:
+            self._last_used_suffix = None
+
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens, positions=positions_2d)
         )
@@ -4615,6 +4659,12 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
+        if self._suffix_cascade is not None:
+            self._suffix_cascade.record_verify(
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
+                req_pool_indices=batch.req_pool_indices,
+            )
         self._after_target_verify(
             batch,
             extra_hidden,
@@ -4687,6 +4737,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             if layout is None
             else torch.clamp(layout.verify_lens - 1, max=gamma)
         )
+        if self._last_used_suffix is not None:
+            num_graded_drafts = torch.where(
+                self._last_used_suffix[: num_graded_drafts.shape[0]] != 0,
+                torch.zeros_like(num_graded_drafts),
+                num_graded_drafts,
+            )
         self._acceptance_estimator.observe(
             features=self._draft_feature,
             num_correct_drafts=(

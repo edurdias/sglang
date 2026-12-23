@@ -73,6 +73,18 @@ class Spec(msgspec.Struct):
         "DFLASH draft input block size. Equal to --speculative-num-draft-tokens "
         "except for DMTP checkpoints whose verify window includes an extra proposal.",
     ] = None
+    speculative_dflash_suffix_min_match: A[
+        int,
+        "DFLASH only. Minimum suffix match length (in tokens) required for the "
+        "zero-host-sync GPU suffix matcher to override DFlash draft tokens per "
+        "request. Set 0 (default) to disable; set >= 1 (e.g. 4) to enable.",
+    ] = 0
+    speculative_dflash_suffix_min_valid: A[
+        int,
+        "DFLASH only. Minimum valid suffix continuation tokens required before "
+        "the GPU suffix cascade overrides DFlash drafts (used when "
+        "--speculative-dflash-suffix-min-match > 0).",
+    ] = 4
     speculative_domino_candidate_pool_size: A[
         int,
         "Domino only. Size of the approximate block-shared base-logit candidate pool. Set to 0 to score the full vocabulary.",

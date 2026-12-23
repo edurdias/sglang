@@ -431,6 +431,17 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             speculative_eagle_topk=1,
         )
 
+    if cfg.speculative_dflash_suffix_min_match < 0:
+        raise ValueError(
+            "DFLASH requires --speculative-dflash-suffix-min-match >= 0, "
+            f"got {cfg.speculative_dflash_suffix_min_match}."
+        )
+    if cfg.speculative_dflash_suffix_min_valid < 1:
+        raise ValueError(
+            "DFLASH requires --speculative-dflash-suffix-min-valid >= 1, "
+            f"got {cfg.speculative_dflash_suffix_min_valid}."
+        )
+
     if cfg.speculative_dflash_block_size is not None:
         if int(cfg.speculative_dflash_block_size) <= 0:
             raise ValueError(
