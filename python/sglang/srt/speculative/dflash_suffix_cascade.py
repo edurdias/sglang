@@ -1,30 +1,35 @@
 # Copyright 2026 SGLang Team
 # Licensed under the Apache License, Version 2.0
-"""Zero-host-sync GPU suffix -> DFlash cascade for `DFlashWorkerV2`.
+"""GPU suffix -> DFlash cascade for `DFlashWorkerV2`.
 
 Maintains a lightweight per-request GPU token history ring (updated on GPU
-after prefill and after target verify, with zero CPU roundtrips and full
-overlap-scheduler compatibility). Before each target verify step, a single
-Triton kernel scans each active request's history for the longest rightmost
-suffix match; requests meeting `(match_len >= min_match, num_valid >= min_valid)`
-replace DFlash's draft proposals with the exact suffix continuation—including
-wider windows (`block_size > draft_block_size`, e.g. 33 or 65 verify slots with
-a 16-token DFlash-2 drafter).
+after prefill and after target verify, with generation tracking on slot
+allocation so reused slots, radix-cache prefix hits, and PD decode arrivals
+start from an accurate, isolated token history). Steady-state decode steps run
+entirely on GPU without host synchronization.
+
+Before each target verify step, a Triton kernel scans each active request's
+history for the longest rightmost suffix match; requests meeting
+`(match_len >= min_match, num_valid >= min_valid)` replace the matched prefix
+of DFlash's draft proposals with the exact suffix continuation while leaving
+any trailing positions beyond `num_valid` untouched.
 
 When stochastic rejection sampling is active (`selector_sample=(candidate_ids,
-q_rows)`), suffix-selected positions receive an exact one-hot proposal
-distribution (`q_rows[..., 0] = 1.0`, `q_rows[..., 1:] = 0.0`,
-`candidate_ids[..., 0] = suffix_tok`) so target verification remains
-mathematically lossless.
+q_rows)`), suffix-overwritten positions receive an exact one-hot proposal
+distribution with strictly distinct candidate ids (`candidate_ids[..., 0] =
+suffix_tok`, `q_rows[..., 0] = 1.0`, `q_rows[..., 1:] = 0.0`) so both sparse
+and dense `scatter_(-1)` verification remain mathematically lossless.
 """
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+MAX_SUFFIX_DEPTH = 64
 
 
 @triton.jit
@@ -49,15 +54,16 @@ def _ring_append_prefill_kernel(
     pref_len = tl.load(prefix_len_ptr + b).to(tl.int64)
     append_next = tl.load(append_next_ptr + b) != 0
 
-    # Fresh request (prefix_len == 0) resets the ring cursor; chunked prefill
-    # continues from the existing logical length.
-    cur_len = tl.where(pref_len == 0, 0, tl.load(ring_len_ptr + slot).to(tl.int64))
+    # Anchoring writes at prefix_len handles fresh prefills (0), chunked
+    # prefills (prior chunk end), radix-cache hits (seeded up to prefix_len by
+    # sync_generations), and mixed-chunk decode rows (idempotent overwrite of
+    # the last bonus token at prefix_len followed by next_token_id).
     ring_row = ring_ptr + slot * RING_LEN
 
-    # Only the tail RING_LEN tokens of a very long prompt can stay in the ring.
+    # Only the tail RING_LEN tokens of a very long extend can stay in the ring.
     skip = tl.maximum(ext_len - RING_LEN, 0)
     copy_len = ext_len - skip
-    base_pos = cur_len + skip
+    base_pos = pref_len + skip
     for off in range(0, copy_len, BLOCK):
         j = off + tl.arange(0, BLOCK).to(tl.int64)
         mask = j < copy_len
@@ -67,7 +73,7 @@ def _ring_append_prefill_kernel(
         dst_idx = (base_pos + j) & RING_MASK
         tl.store(ring_row + dst_idx, tok, mask=mask)
 
-    after_prompt = cur_len + ext_len
+    after_prompt = pref_len + ext_len
     if append_next:
         next_tok = tl.load(next_token_ids_ptr + b).to(tl.int32)
         tl.store(ring_row + (after_prompt & RING_MASK), next_tok)
@@ -93,12 +99,8 @@ def _ring_append_verify_kernel(
     n_acc = tl.load(accept_lens_ptr + b).to(tl.int64)
     cur_len = tl.load(ring_len_ptr + slot).to(tl.int64)
 
-    # Note: the first accepted token (bonus token from the prior step) is
-    # already the last token in the ring; only newly committed drafts + new
-    # bonus token (tokens[1..n_acc] or tokens[0..n_acc] depending on layout)
-    # need appending. In DFlashWorkerV2, accept.tokens[b, :accept_lens[b]]
-    # holds the newly sampled tokens for this verify step (drafts accepted
-    # plus bonus token), which have NOT been written yet.
+    # In DFlashWorkerV2, accept.tokens[b, :accept_lens[b]] holds the newly
+    # committed tokens from this verify step (accepted drafts + bonus token).
     j = tl.arange(0, BLOCK_PO2).to(tl.int64)
     mask = j < n_acc
     tok = tl.load(accept_tokens_ptr + b * accept_stride + j, mask=mask, other=0).to(
@@ -131,13 +133,12 @@ def _suffix_cascade_dflash_kernel(
     RING_MASK: tl.constexpr,
     GAMMA: tl.constexpr,
     GAMMA_PO2: tl.constexpr,
-    DRAFT_GAMMA: tl.constexpr,
     HAS_SELECTOR: tl.constexpr,
     TOP_K: tl.constexpr,
     TOP_K_PO2: tl.constexpr,
 ):
     """Find the longest rightmost suffix match in each request's GPU ring and
-    merge suffix vs DFlash draft tokens in place."""
+    overwrite the matched prefix of DFlash's draft proposals in place."""
     b = tl.program_id(0).to(tl.int64)
     slot = tl.load(req_pool_ptr + b).to(tl.int64)
     total_len = tl.load(ring_len_ptr + slot).to(tl.int64)
@@ -149,7 +150,9 @@ def _suffix_cascade_dflash_kernel(
 
     if avail >= MIN_MATCH + MIN_VALID:
         start_pos = total_len - avail + 1
-        end_pos = total_len - MIN_VALID
+        # Inclusive of total_len - MIN_VALID so a match with exactly MIN_VALID
+        # continuation tokens is eligible.
+        end_pos = total_len - MIN_VALID + 1
         last_tok = tl.load(ring_row + ((total_len - 1) & RING_MASK))
 
         d_offs = tl.arange(0, DEPTH_PO2).to(tl.int64)
@@ -182,35 +185,33 @@ def _suffix_cascade_dflash_kernel(
     use_suffix = (best_len >= MIN_MATCH) & (num_valid >= MIN_VALID)
     tl.store(used_suffix_ptr + b, use_suffix.to(tl.int8))
 
-    j = tl.arange(0, GAMMA_PO2).to(tl.int64)
-    g_mask = j < GAMMA
-    bonus_tok = tl.load(draft_tokens_ptr + b * draft_stride)
-
     if use_suffix:
-        s_mask = g_mask & (j < num_valid)
+        j = tl.arange(0, GAMMA_PO2).to(tl.int64)
+        s_mask = (j < GAMMA) & (j < num_valid)
         s_tok = tl.load(
             ring_row + ((best_pos + j) & RING_MASK), mask=s_mask, other=0
         ).to(tl.int64)
-        out_tok = tl.where(j < num_valid, s_tok, bonus_tok)
-        tl.store(draft_tokens_ptr + b * draft_stride + 1 + j, out_tok, mask=g_mask)
-    elif GAMMA > DRAFT_GAMMA:
-        # Wide verify window with narrower neural draft: pad trailing slots
-        # [DRAFT_GAMMA..GAMMA) with the bonus token so no stale drafts leak.
-        pad_mask = g_mask & (j >= DRAFT_GAMMA)
-        tl.store(draft_tokens_ptr + b * draft_stride + 1 + j, bonus_tok, mask=pad_mask)
+        # Keep DFlash's own proposals intact for any positions j >= num_valid.
+        tl.store(draft_tokens_ptr + b * draft_stride + 1 + j, s_tok, mask=s_mask)
 
-    if HAS_SELECTOR:
-        k_offs = tl.arange(0, TOP_K_PO2).to(tl.int64)
-        k_mask = k_offs < TOP_K
-        q_one_hot = tl.where(k_offs == 0, 1.0, 0.0)
-        for s in range(GAMMA):
-            is_override = use_suffix | (s >= DRAFT_GAMMA)
-            if is_override:
-                tok = tl.load(draft_tokens_ptr + b * draft_stride + 1 + s)
-                c_base = cand_ids_ptr + b * cand_stride_0 + s * cand_stride_1
-                q_base = q_rows_ptr + b * q_stride_0 + s * q_stride_1
-                tl.store(c_base + k_offs, tok, mask=k_mask)
-                tl.store(q_base + k_offs, q_one_hot, mask=k_mask)
+        if HAS_SELECTOR:
+            k_offs = tl.arange(0, TOP_K_PO2).to(tl.int64)
+            k_mask = k_offs < TOP_K
+            q_one_hot = tl.where(k_offs == 0, 1.0, 0.0)
+            for s in range(GAMMA):
+                if s < num_valid:
+                    tok = tl.load(draft_tokens_ptr + b * draft_stride + 1 + s)
+                    # Strictly distinct candidate ids in [0, max(tok, TOP_K-1)]:
+                    # slot 0 = tok (prob 1.0); slot k>0 = k-1 if k <= tok else k (prob 0.0).
+                    cand_k = tl.where(
+                        k_offs == 0,
+                        tok,
+                        tl.where(k_offs <= tok, k_offs - 1, k_offs),
+                    )
+                    c_base = cand_ids_ptr + b * cand_stride_0 + s * cand_stride_1
+                    q_base = q_rows_ptr + b * q_stride_0 + s * q_stride_1
+                    tl.store(c_base + k_offs, cand_k, mask=k_mask)
+                    tl.store(q_base + k_offs, q_one_hot, mask=k_mask)
 
 
 class DFlashSuffixCascade:
@@ -221,37 +222,37 @@ class DFlashSuffixCascade:
         *,
         max_num_reqs: int,
         block_size: int,
-        draft_block_size: int,
         min_match: int,
         min_valid: int = 4,
-        max_depth: int = 64,
+        max_depth: int = MAX_SUFFIX_DEPTH,
         ring_len: int = 4096,
         device: torch.device,
     ) -> None:
-        if min_match < 1:
-            raise ValueError(f"min_match={min_match} must be >= 1")
-        if min_valid < 1:
-            raise ValueError(f"min_valid={min_valid} must be >= 1")
-        if block_size < 2 or draft_block_size < 2 or draft_block_size > block_size:
+        if max_num_reqs < 1:
+            raise ValueError(f"max_num_reqs={max_num_reqs} must be >= 1")
+        if block_size < 2:
+            raise ValueError(f"block_size={block_size} must be >= 2")
+        if not 1 <= min_match <= max_depth:
             raise ValueError(
-                f"Expected 2 <= draft_block_size ({draft_block_size}) "
-                f"<= block_size ({block_size})"
+                f"min_match={min_match} must be in [1, max_depth={max_depth}]"
+            )
+        if not 1 <= min_valid <= block_size - 1:
+            raise ValueError(
+                f"min_valid={min_valid} must be in [1, block_size - 1={block_size - 1}]"
             )
         if ring_len <= 0 or (ring_len & (ring_len - 1)) != 0:
             raise ValueError(f"ring_len={ring_len} must be a positive power of two")
 
         self.max_num_reqs = int(max_num_reqs)
         self.block_size = int(block_size)
-        self.draft_block_size = int(draft_block_size)
         self.gamma = self.block_size - 1
-        self.draft_gamma = self.draft_block_size - 1
         self.min_match = int(min_match)
         self.min_valid = int(min_valid)
         self.max_depth = int(max_depth)
         self.ring_len = int(ring_len)
         self.device = device
 
-        # GPU-resident token ring per request pool slot (~16 KB per slot at 4096).
+        # GPU-resident token ring per request pool row (~16 KB per row at 4096).
         self.ring = torch.zeros(
             (self.max_num_reqs, self.ring_len), dtype=torch.int32, device=device
         )
@@ -261,6 +262,67 @@ class DFlashSuffixCascade:
         self.used_suffix = torch.zeros(
             (self.max_num_reqs,), dtype=torch.int8, device=device
         )
+        # Tracks req_to_token_pool.req_generation per row on CPU so slot reuse,
+        # radix-cache hits, and PD decode arrivals never read stale history.
+        self._slot_generation = torch.full((self.max_num_reqs,), -1, dtype=torch.int64)
+
+    def sync_generations(
+        self,
+        *,
+        reqs: Optional[Sequence],
+        req_generation: Optional[torch.Tensor],
+        prefix_lens: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Reset/seed any slot whose `req_generation` changed since last seen."""
+        if not reqs or req_generation is None:
+            return
+        slots_list = [int(req.kv.req_pool_idx) for req in reqs]
+        slots = torch.tensor(slots_list, dtype=torch.int64)
+        cur_gen = req_generation[slots]
+        fresh_mask = self._slot_generation[slots] != cur_gen
+        if not bool(fresh_mask.any()):
+            return
+
+        ring_mask = self.ring_len - 1
+        for idx in fresh_mask.nonzero(as_tuple=False).view(-1).tolist():
+            req = reqs[idx]
+            slot = slots_list[idx]
+            self._slot_generation[slot] = int(cur_gen[idx].item())
+
+            origin = getattr(req, "origin_input_ids", None) or ()
+            out = getattr(req, "output_ids", None) or ()
+            if prefix_lens is not None:
+                seed_total = int(prefix_lens[idx])
+            else:
+                seed_total = len(origin) + len(out)
+
+            if seed_total <= 0:
+                self.ring_len_buf[slot].fill_(0)
+                continue
+
+            if seed_total <= len(origin):
+                start = max(0, seed_total - self.ring_len)
+                tail = origin[start:seed_total]
+            else:
+                full = list(origin) + list(out)
+                seed_total = min(seed_total, len(full))
+                start = max(0, seed_total - self.ring_len)
+                tail = full[start:seed_total]
+
+            if not tail:
+                self.ring_len_buf[slot].fill_(0)
+                continue
+
+            n = len(tail)
+            t_cpu = torch.tensor(tail, dtype=torch.int32)
+            start_mod = start & ring_mask
+            first = min(n, self.ring_len - start_mod)
+            self.ring[slot, start_mod : start_mod + first].copy_(
+                t_cpu[:first], non_blocking=True
+            )
+            if first < n:
+                self.ring[slot, : n - first].copy_(t_cpu[first:], non_blocking=True)
+            self.ring_len_buf[slot].fill_(seed_total)
 
     def record_prefill(
         self,
@@ -271,10 +333,18 @@ class DFlashSuffixCascade:
         extend_lens: torch.Tensor,
         prefix_lens: torch.Tensor,
         append_next_mask: Optional[torch.Tensor] = None,
+        reqs: Optional[Sequence] = None,
+        req_generation: Optional[torch.Tensor] = None,
+        prefix_lens_cpu: Optional[Sequence[int]] = None,
     ) -> None:
         bs = int(req_pool_indices.shape[0])
         if bs == 0:
             return
+        self.sync_generations(
+            reqs=reqs,
+            req_generation=req_generation,
+            prefix_lens=prefix_lens_cpu,
+        )
         if append_next_mask is None:
             append_next_mask = torch.ones((bs,), dtype=torch.int8, device=self.device)
         extend_starts = torch.cumsum(extend_lens, dim=0) - extend_lens
@@ -324,12 +394,16 @@ class DFlashSuffixCascade:
         req_pool_indices: torch.Tensor,
         draft_tokens: torch.Tensor,
         selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        reqs: Optional[Sequence] = None,
+        req_generation: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Merge suffix proposals into `draft_tokens` (`[B, block_size]`) and
         return `used_suffix[:B]` (`int8`, 1 where suffix overrode DFlash)."""
         bs = int(draft_tokens.shape[0])
         if bs == 0:
             return self.used_suffix[:0]
+        self.sync_generations(reqs=reqs, req_generation=req_generation)
+
         has_selector = selector_sample is not None
         if has_selector:
             cand_ids, q_rows = selector_sample
@@ -363,7 +437,6 @@ class DFlashSuffixCascade:
             RING_MASK=self.ring_len - 1,
             GAMMA=self.gamma,
             GAMMA_PO2=max(1, triton.next_power_of_2(self.gamma)),
-            DRAFT_GAMMA=self.draft_gamma,
             HAS_SELECTOR=has_selector,
             TOP_K=top_k,
             TOP_K_PO2=max(1, triton.next_power_of_2(top_k)),

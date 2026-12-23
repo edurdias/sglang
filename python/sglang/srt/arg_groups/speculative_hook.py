@@ -328,6 +328,13 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 "DP spec/prefill coordination requires single-layer EAGLE, EAGLE3 or DSPARK"
             )
 
+    if cfg.speculative_dflash_suffix_min_match != 0 and cfg.speculative_algorithm != "DFLASH":
+        raise ValueError(
+            "--speculative-dflash-suffix-min-match is only supported with "
+            "--speculative-algorithm DFLASH, "
+            f"got {cfg.speculative_algorithm!r}."
+        )
+
     if cfg.speculative_adaptive:
         _maybe_disable_adaptive(server_args)
         if cfg.speculative_adaptive:
@@ -431,9 +438,9 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             speculative_eagle_topk=1,
         )
 
-    if cfg.speculative_dflash_suffix_min_match < 0:
+    if not 0 <= cfg.speculative_dflash_suffix_min_match <= 64:
         raise ValueError(
-            "DFLASH requires --speculative-dflash-suffix-min-match >= 0, "
+            "DFLASH requires 0 <= --speculative-dflash-suffix-min-match <= 64, "
             f"got {cfg.speculative_dflash_suffix_min_match}."
         )
     if cfg.speculative_dflash_suffix_min_valid < 1:
@@ -441,6 +448,23 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             "DFLASH requires --speculative-dflash-suffix-min-valid >= 1, "
             f"got {cfg.speculative_dflash_suffix_min_valid}."
         )
+    if cfg.speculative_dflash_suffix_min_match > 0:
+        from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
+
+        if is_dmtp_draft_config(_load_draft_hf_config(cfg)):
+            raise ValueError(
+                "--speculative-dflash-suffix-min-match is not supported with DMTP draft models."
+            )
+        if (
+            cfg.speculative_num_draft_tokens is not None
+            and cfg.speculative_dflash_suffix_min_valid
+            > int(cfg.speculative_num_draft_tokens) - 1
+        ):
+            raise ValueError(
+                "DFLASH requires --speculative-dflash-suffix-min-valid <= "
+                f"speculative_num_draft_tokens - 1 ({int(cfg.speculative_num_draft_tokens) - 1}), "
+                f"got {cfg.speculative_dflash_suffix_min_valid}."
+            )
 
     if cfg.speculative_dflash_block_size is not None:
         if int(cfg.speculative_dflash_block_size) <= 0:

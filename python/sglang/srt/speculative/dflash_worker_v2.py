@@ -947,21 +947,6 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         self._suffix_cascade = None
         self._last_used_suffix: Optional[torch.Tensor] = None
-        suffix_min_match = int(get_spec().speculative_dflash_suffix_min_match)
-        if suffix_min_match > 0:
-            from sglang.srt.speculative.dflash_suffix_cascade import (
-                DFlashSuffixCascade,
-            )
-
-            max_reqs = int(self.model_runner.req_to_token_pool.size)
-            self._suffix_cascade = DFlashSuffixCascade(
-                max_num_reqs=max_reqs,
-                block_size=int(self.block_size),
-                draft_block_size=int(self.draft_block_size),
-                min_match=suffix_min_match,
-                min_valid=int(get_spec().speculative_dflash_suffix_min_valid),
-                device=self.device,
-            )
 
         self._mask_token = draft_config.mask_token
         self._mask_token_id_override = draft_config.mask_token_id
@@ -1305,11 +1290,38 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         if get_spec().speculative_dflash_draft_kv_ring:
             self._init_draft_kv_ring()
+        suffix_min_match = int(get_spec().speculative_dflash_suffix_min_match)
+        if suffix_min_match > 0:
+            self._init_suffix_cascade(suffix_min_match)
         if self.corrector is not None:
             self.corrector_context = CorrectorContext(
                 self.corrector,
                 pool=self.draft_model_runner.token_to_kv_pool,
                 req_pool_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+            )
+
+    def _init_suffix_cascade(self, min_match: int) -> None:
+        from sglang.srt.speculative.dflash_suffix_cascade import DFlashSuffixCascade
+
+        if int(self.draft_block_size) != int(self.block_size):
+            raise ValueError(
+                "--speculative-dflash-suffix-min-match requires "
+                f"draft_block_size ({self.draft_block_size}) == "
+                f"block_size ({self.block_size})."
+            )
+        req_to_token_rows = int(
+            self.model_runner.req_to_token_pool.req_to_token.shape[0]
+        )
+        self._suffix_cascade = DFlashSuffixCascade(
+            max_num_reqs=req_to_token_rows,
+            block_size=int(self.block_size),
+            min_match=min_match,
+            min_valid=int(get_spec().speculative_dflash_suffix_min_valid),
+            device=self.device,
+        )
+        if self._megakernel_dflash_runtime is not None and get_parallel().tp_rank == 0:
+            logger.warning(
+                "DFLASH suffix cascade enabled: bypassing bound megakernel decode runtime."
             )
 
     def _init_draft_kv_ring(self) -> None:
@@ -3837,7 +3849,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self._suffix_cascade is not None:
                 append_next_mask = None
                 if batch.chunked_req is not None:
-                    append_next_mask = torch.tensor(
+                    append_next_mask = async_h2d(
                         [0 if req is batch.chunked_req else 1 for req in batch.reqs],
                         dtype=torch.int8,
                         device=device,
@@ -3849,6 +3861,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                     extend_lens=ctx_lens,
                     prefix_lens=draft_seq_lens,
                     append_next_mask=append_next_mask,
+                    reqs=batch.reqs,
+                    req_generation=self.model_runner.req_to_token_pool.req_generation,
+                    prefix_lens_cpu=batch.prefix_lens,
                 )
             self._after_target_prefill(
                 batch,
@@ -4410,6 +4425,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                 req_pool_indices=batch.req_pool_indices,
                 draft_tokens=draft_tokens,
                 selector_sample=self._selector_sample,
+                reqs=batch.reqs,
+                req_generation=self.model_runner.req_to_token_pool.req_generation,
             )
         else:
             self._last_used_suffix = None
