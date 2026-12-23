@@ -7,6 +7,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+
 if not torch.cuda.is_available():
     pytest.skip("requires CUDA", allow_module_level=True)
 
@@ -96,7 +100,9 @@ def test_prefill_verify_mixed_batch_and_distinct_selector_one_hot():
     c0 = cand_ids[0].cpu()
     for pos in range(15):
         row_ids = c0[pos].tolist()
-        assert len(set(row_ids)) == 4, f"duplicate candidate ids at pos {pos}: {row_ids}"
+        assert len(set(row_ids)) == 4, (
+            f"duplicate candidate ids at pos {pos}: {row_ids}"
+        )
     dense = torch.zeros((15, 1024), dtype=torch.float32, device=DEVICE)
     dense.scatter_(-1, cand_ids[0], q_rows[0])
     for pos, tok in enumerate(expected_cont):
@@ -188,7 +194,9 @@ def test_slot_reuse_radix_cache_hit_and_pd_decode():
         next_token_ids=torch.tensor([14], dtype=torch.int64, device=DEVICE),
         req_pool_indices=torch.tensor([2], dtype=torch.int32, device=DEVICE),
         extend_lens=torch.tensor([len(uncached)], dtype=torch.int32, device=DEVICE),
-        prefix_lens=torch.tensor([len(cached_prefix)], dtype=torch.int32, device=DEVICE),
+        prefix_lens=torch.tensor(
+            [len(cached_prefix)], dtype=torch.int32, device=DEVICE
+        ),
         reqs=[req_b],
         req_generation=req_gen,
         prefix_lens_cpu=[len(cached_prefix)],
@@ -248,10 +256,6 @@ def test_chunked_prefill_ring_wraparound_and_partial_continuation():
     )
     assert cascade.ring_len_buf[1].item() == 40
 
-    # Chunk 2 (final): [1,2,3,4,5, 6,7,8,9] then anchor [1,2,3,4] + bonus=5.
-    # Continuation after matching [1,2,3,4,5] has exactly 4 tokens before the
-    # anchor repeats: [6,7,8,9, 1,2,3,4,5] -> wait, here total_len - best_pos = 9;
-    # test exact min_valid=4 boundary separately below.
     c2 = [1, 2, 3, 4, 5, 6, 7, 8, 9] + [1, 2, 3, 4]
     cascade.record_prefill(
         input_ids=torch.tensor(c2, dtype=torch.int64, device=DEVICE),
